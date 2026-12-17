@@ -171,9 +171,13 @@ class Executor(AgentExecutor):
             if judge_tools:
                 active_graph = build_agent_graph(external_tools=[*self._mcp_tools, *judge_tools])
 
-            overrides = {}
-            if task and task.metadata:
-                overrides = dict(task.metadata)
+            # The SDK's new_task() retains the message in history, but does
+            # not copy request or message metadata into task.metadata.
+            overrides = dict(task.metadata or {})
+            for metadata in (msg.metadata, context.metadata):
+                for key in ("source_files", "source_docs"):
+                    if metadata and key in metadata:
+                        overrides[key] = metadata[key]
 
             graph_started = True
             final_answer, steps, updated_history = await run_agent(
@@ -194,7 +198,9 @@ class Executor(AgentExecutor):
 
             # Stream step-level status updates for transparency
             for step in steps:
-                action = step.get("action", step["node"])
+                action = step.get("action") or step.get("node")
+                if not action:
+                    continue
                 await updater.update_status(
                     TaskState.working,
                     new_agent_text_message(action),

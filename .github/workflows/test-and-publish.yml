@@ -12,6 +12,8 @@ on:
 jobs:
   test-and-publish:
     runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.13"
 
     # These permissions are required for the workflow to:
     # - Read repository contents (checkout code)
@@ -47,20 +49,20 @@ jobs:
 
       - name: Start agent container
         env:
-          SECRETS_JSON: ${{ toJson(secrets) }}
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          echo "$SECRETS_JSON" | jq -r 'to_entries[] | "\(.key)=\(.value)"' > .env
-          docker run -d -p 9009:9009 --name agent-container --env-file .env $(echo "${{ steps.meta.outputs.tags }}" | head -n1) --host 0.0.0.0 --port 9009
+          image=$(head -n1 <<< "$IMAGE_TAGS")
+          docker run -d -p 127.0.0.1:9009:9009 --name agent-container "$image"
           timeout 30 bash -c 'until curl -sf http://localhost:9009/.well-known/agent-card.json > /dev/null; do sleep 1; done'
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v4
 
       - name: Install test dependencies
-        run: uv sync --extra test
+        run: uv sync --locked --extra test
 
       - name: Run tests
-        run: uv run pytest
+        run: uv run --locked pytest -q
 
       - name: Stop container and show logs
         if: always()

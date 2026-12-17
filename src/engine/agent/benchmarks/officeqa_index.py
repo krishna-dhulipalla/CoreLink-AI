@@ -485,7 +485,8 @@ def build_officeqa_index(
     if root is None:
         raise FileNotFoundError("No OfficeQA corpus directory found. Set OFFICEQA_CORPUS_DIR or pass --corpus-root.")
     resolved_index_dir = resolve_officeqa_index_dir(root, str(index_dir) if index_dir is not None else None, create=True)
-    entries = [build_manifest_entry(path, root) for path in iter_officeqa_files(root, max_files=max_files)]
+    files = iter_officeqa_files(root, max_files=max_files, index_dir=resolved_index_dir)
+    entries = [build_manifest_entry(path, root) for path in files]
     summary = write_officeqa_manifest(entries, root, resolved_index_dir)
     summary["validation"] = validate_manifest_records(entries)
     summary["index_dir"] = str(resolved_index_dir)
@@ -573,14 +574,19 @@ def _score_record(record: dict[str, Any], profile: dict[str, Any]) -> tuple[floa
     return score, best_unit
 
 
-def _source_hint_score(document_id: str, allowed_document_ids: set[str], source_files_policy: str) -> float:
-    if not allowed_document_ids or source_files_policy == "off":
-        return 0.0
-    if document_id in allowed_document_ids:
-        return 0.45 if source_files_policy == "soft" else 0.8
-    if source_files_policy == "hard":
-        return -10.0
-    return 0.0
+def source_file_scope(
+    records: list[dict[str, Any]], source_files: list[str] | None, policy: str,
+) -> tuple[str, set[str], bool]:
+    """A hard filter with no matches must remain an empty selection."""
+    policy = _normalize_source_files_policy(policy)
+    if not source_files or policy == "off":
+        return policy, set(), False
+    paths = {
+        item["relative_path"]
+        for item in match_source_files_to_records(source_files, records, strict=policy == "hard")
+        if item["matched"]
+    }
+    return policy, paths, policy == "hard"
 
 
 def search_officeqa_corpus_index(
@@ -621,20 +627,15 @@ def search_officeqa_corpus_index(
         metric=metric,
     )
 
-    allowed_document_ids = {
-        item.get("document_id", "")
-        for item in resolve_source_files_to_manifest(source_files or [], corpus_root=corpus_root, index_dir=index_dir)
-        if item.get("matched")
-    }
-    normalized_source_files_policy = _normalize_source_files_policy(source_files_policy)
+    policy, source_paths, hard_filter = source_file_scope(records, source_files, source_files_policy)
+    if hard_filter:
+        records = [record for record in records if record["relative_path"] in source_paths]
     candidate_records = _record_pool(records, profile, top_k)
     scored = []
     for record in candidate_records:
-        document_id = str(record.get("document_id", ""))
-        if normalized_source_files_policy == "hard" and allowed_document_ids and document_id not in allowed_document_ids:
-            continue
         score, best_unit = _score_record(record, profile)
-        score += _source_hint_score(document_id, allowed_document_ids, normalized_source_files_policy)
+        if record["relative_path"] in source_paths:
+            score += 0.8 if hard_filter else 0.45
         if score <= 0:
             continue
         scored.append((score, record, best_unit))
@@ -688,9 +689,9 @@ def search_officeqa_corpus_index(
         "result_count": len(results),
         "index_mode": "officeqa_manifest",
         "candidate_pool_size": len(candidate_records),
-        "source_files_filter_applied": bool(allowed_document_ids) and normalized_source_files_policy == "hard",
-        "source_files_prior_applied": bool(allowed_document_ids) and normalized_source_files_policy in {"soft", "hard"},
-        "source_files_policy": normalized_source_files_policy,
+        "source_files_filter_applied": hard_filter,
+        "source_files_prior_applied": bool(source_paths),
+        "source_files_policy": policy,
     }
 
 
@@ -703,14 +704,12 @@ def resolve_indexed_corpus_document(
     _, records = _load_records(corpus_root, index_dir)
     if not records:
         return None
-    normalized_path = normalize_source_name(path)
-    for record in records:
-        if document_id and str(record.get("document_id", "")) == document_id:
-            return record
-        if path and str(record.get("relative_path", "")) == path:
-            return record
-        if normalized_path and normalized_path in set(str(item) for item in record.get("source_aliases", [])):
-            return record
+    if path:
+        match = match_source_files_to_records([path], records)[0]
+        if match["matched"]:
+            return next(record for record in records if record["relative_path"] == match["relative_path"])
+    if document_id:
+        return next((record for record in records if record.get("document_id") == document_id), None)
     return None
 
 
@@ -720,8 +719,6 @@ def resolve_source_files_to_manifest(
     index_dir: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     _, records = _load_records(corpus_root, index_dir)
-    if not records:
-        return []
     return match_source_files_to_records(source_files, records)
 
 

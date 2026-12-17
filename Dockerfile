@@ -27,7 +27,7 @@ RUN --mount=type=cache,target=/home/agent/.cache/uv,uid=1000 \
     uv sync --locked --no-dev --no-editable
 
 # Production entrypoint
-ENTRYPOINT ["uv", "run", "python", "-m", "engine.a2a.server"]
+ENTRYPOINT ["/home/agent/.venv/bin/python", "-m", "engine.a2a.server"]
 CMD ["--host", "0.0.0.0", "--port", "9009"]
 
 EXPOSE 9009

@@ -64,8 +64,7 @@ def normalize_source_name(value: str) -> str:
 def resolve_officeqa_corpus_root(raw: str | None = None) -> Path | None:
     if raw:
         candidate = Path(raw).expanduser().resolve()
-        if candidate.exists() and candidate.is_dir():
-            return candidate
+        return candidate if candidate.is_dir() else None
 
     for env_name in _CORPUS_ENV_NAMES:
         env_value = os.getenv(env_name, "").strip()
@@ -103,10 +102,19 @@ def officeqa_index_schema_version() -> int:
     return _INDEX_SCHEMA_VERSION
 
 
-def iter_officeqa_files(corpus_root: Path, max_files: int = _MAX_FILES) -> list[Path]:
+def iter_officeqa_files(
+    corpus_root: Path, max_files: int = _MAX_FILES, *, index_dir: Path | None = None,
+) -> list[Path]:
+    if max_files < 1:
+        raise ValueError("max_files must be positive")
+    root = corpus_root.resolve()
+    target = index_dir or resolve_officeqa_index_dir(root)
     files: list[Path] = []
-    for path in sorted(corpus_root.rglob("*")):
-        if not path.is_file():
+    for path in sorted(root.rglob("*")):
+        # Never let generated metadata displace documents on a bounded rebuild.
+        if _INDEX_DIR_NAME in path.relative_to(root).parts or path == metadata_path(target):
+            continue
+        if not path.is_file() or (path.is_symlink() and not path.resolve().is_relative_to(root)):
             continue
         if path.suffix.lower() not in _SUPPORTED_EXTENSIONS:
             continue
@@ -861,8 +869,22 @@ def _validation_flags(entry: dict[str, Any]) -> list[str]:
     return flags
 
 
-def build_manifest_entry(path: Path, corpus_root: Path) -> dict[str, Any]:
+def source_identity(path: Path, corpus_root: Path) -> dict[str, Any]:
+    """Use the same aliases for manifest searches and direct file scans."""
     relative_path = path.relative_to(corpus_root).as_posix()
+    return {
+        "document_id": normalize_source_name(relative_path) or "document",
+        "relative_path": relative_path,
+        "source_key": normalize_source_name(path.stem),
+        "source_aliases": sorted({
+            normalize_source_name(relative_path),
+            normalize_source_name(path.name),
+            normalize_source_name(path.stem),
+        }),
+    }
+
+
+def build_manifest_entry(path: Path, corpus_root: Path) -> dict[str, Any]:
     text = read_officeqa_document_text(path)
     preview = _preview_text(text)
     payload = _json_payload(path)
@@ -876,16 +898,8 @@ def build_manifest_entry(path: Path, corpus_root: Path) -> dict[str, Any]:
         "unit_hints": [],
     }
     table_units = _table_units_from_payload(payload, path=path) if payload is not None else []
-    source_aliases = sorted({
-        normalize_source_name(relative_path),
-        normalize_source_name(path.name),
-        normalize_source_name(path.stem),
-    })
     entry = {
-        "document_id": normalize_source_name(relative_path) or "document",
-        "relative_path": relative_path,
-        "source_key": normalize_source_name(path.stem),
-        "source_aliases": source_aliases,
+        **source_identity(path, corpus_root),
         "file_name": path.name,
         "file_format": path.suffix.lower().lstrip(".") or "text",
         "size_bytes": path.stat().st_size,
@@ -971,19 +985,30 @@ def load_officeqa_index_metadata(corpus_root: Path | None = None, index_dir: Pat
         return {}
 
 
-def match_source_files_to_records(source_files: list[str], records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def match_source_files_to_records(
+    source_files: list[str], records: list[dict[str, Any]], *, strict: bool = False,
+) -> list[dict[str, Any]]:
+    """Prefer exact paths. Only soft hints may substitute a different file format."""
     matches: list[dict[str, Any]] = []
-    record_by_alias: dict[str, dict[str, Any]] = {}
+    by_path = {record["relative_path"]: record for record in records}
+    by_alias: dict[str, dict[str, Any] | None] = {}
     for record in records:
-        for alias in record.get("source_aliases", []):
-            record_by_alias[str(alias)] = record
-        record_by_alias[str(record.get("source_key", ""))] = record
+        if strict:
+            path = Path(record["relative_path"])
+            aliases = {path.name, path.stem}
+        else:
+            aliases = {*record.get("source_aliases", []), record.get("source_key")}
+        for alias in aliases:
+            if alias:
+                # A duplicate basename cannot identify a single source.
+                by_alias[alias] = None if alias in by_alias else record
 
     for source_file in source_files:
-        normalized = normalize_source_name(source_file)
-        record = record_by_alias.get(normalized)
-        if record is None and "." in source_file:
-            record = record_by_alias.get(normalize_source_name(Path(source_file).stem))
+        name = source_file.strip().replace("\\", "/")
+        alias = name if strict else normalize_source_name(name)
+        record = by_path.get(name) or by_alias.get(alias)
+        if not strict and record is None and alias not in by_alias and "/" not in name and "." in name:
+            record = by_alias.get(normalize_source_name(Path(name).stem))
         matches.append(
             {
                 "source_file": source_file,

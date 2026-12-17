@@ -11,6 +11,7 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
+from engine.agent.conversation import current_answer, previous_turns, public_text
 from engine.agent.contracts import (
     AnswerContract,
     CuratedContext,
@@ -260,6 +261,7 @@ def task_planner(state: RuntimeState) -> dict[str, Any]:
     if heuristic_intent.confidence < 0.9:
         messages = [
             SystemMessage(content=PLANNER_SYSTEM),
+            *previous_turns(state["messages"]),
             HumanMessage(
                 content=json.dumps(
                     {
@@ -1742,10 +1744,7 @@ def _officeqa_retry_policy(
 
 
 def _latest_public_answer(state: RuntimeState) -> str:
-    for msg in reversed(state.get("messages", [])):
-        if isinstance(msg, AIMessage) and msg.content and not msg.tool_calls:
-            return str(msg.content)
-    return ""
+    return current_answer(state.get("messages", []))
 
 
 def _exact_quant_answer(state: RuntimeState) -> str | None:
@@ -3011,6 +3010,7 @@ def make_executor(registry: dict[str, dict[str, Any]]):
                 )
             )
         )
+        prompt_messages.extend(previous_turns(state["messages"]))
         prompt_messages.append(HumanMessage(content=task_text))
 
         prompt_tokens = count_tokens(prompt_messages)
@@ -3048,7 +3048,7 @@ def make_executor(registry: dict[str, dict[str, Any]]):
         t0 = time.monotonic()
         response = model.invoke(prompt_messages)
         latency = (time.monotonic() - t0) * 1000
-        content = str(getattr(response, "content", "") or "").strip()
+        content = public_text(response) if isinstance(response, AIMessage) else str(response.content or "").strip()
         if tracker:
             tracker.record(
                 operator="executor",
