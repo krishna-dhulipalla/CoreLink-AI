@@ -170,6 +170,8 @@ CoreLink AI is configured through environment variables in `.env` (see `.env.exa
 - **Budgets & limits**: `MAX_TOOL_CALLS`, `MAX_REVISE_CYCLES`, `MAX_CONTEXT_TOKENS`, `DOCUMENT_ANALYSIS_MAX_TOOL_CALLS`, `RETRIEVAL_ANALYSIS_MAX_TOOL_CALLS`
 - **Corpus & persistence**: `OFFICEQA_CORPUS_DIR`, `OFFICEQA_INDEX_DIR`, `MEMORY_DB_PATH`
 
+For follow-up questions over A2A, set `BENCHMARK_STATELESS=0` and reuse the returned `contextId` in the next message. The agent passes completed exchanges to the planner and solver. The example configuration uses `BENCHMARK_STATELESS=1` to keep benchmark questions independent.
+
 ## Evaluation
 
 The repository includes benchmark and smoke-test harnesses used to harden the runtime under document-heavy analytical tasks:
@@ -184,6 +186,10 @@ uv run python scripts/build_officeqa_index.py
 # Run the OfficeQA regression smoke slice
 uv run python scripts/run_officeqa_regression.py --smoke
 ```
+
+If an older index includes `index_metadata.json` as a document, rebuild it once with the command above. Rebuilding now excludes the generated metadata.
+
+A2A requests can supply `source_files` or `source_docs` in the message or request metadata. The `search_reference_corpus` tool treats `source_files` as ranking hints by default. With `source_files_policy="hard"` and a nonempty list, it searches only matching files, even without an index. Use corpus-relative paths to distinguish duplicate filenames. Unmatched or ambiguous names contribute no results.
 
 These evaluations are useful for regression testing, but CoreLink AI is not tied to a single benchmark. The architecture generalizes across finance, legal, and document-grounded analytical reasoning tasks.
 

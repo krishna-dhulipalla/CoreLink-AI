@@ -17,11 +17,13 @@ from engine.agent.benchmarks.officeqa_index import (
     officeqa_index_available,
     resolve_indexed_corpus_document,
     search_officeqa_corpus_index,
+    source_file_scope,
 )
 from engine.agent.benchmarks.officeqa_manifest import (
     iter_officeqa_files,
     read_officeqa_document_text,
     resolve_officeqa_corpus_root,
+    source_identity,
 )
 from engine.agent.tools.officeqa_json_context import dedupe_context_parts, iter_stateful_table_nodes
 from engine.agent.tools.officeqa_typing import classify_table_typing
@@ -1489,29 +1491,37 @@ def search_reference_corpus(
             query,
             corpus_root=root,
             top_k=top_k,
-              snippet_chars=snippet_chars,
-              source_files=source_files,
-              source_files_policy=source_files_policy,
-              target_years=target_years,
-              publication_year_window=publication_year_window,
-              preferred_publication_years=preferred_publication_years,
-              acceptable_publication_lag_years=acceptable_publication_lag_years,
-              retrospective_evidence_allowed=retrospective_evidence_allowed,
-              retrospective_evidence_required=retrospective_evidence_required,
-              publication_scope_explicit=publication_scope_explicit,
+            snippet_chars=snippet_chars,
+            source_files=source_files,
+            source_files_policy=source_files_policy,
+            target_years=target_years,
+            publication_year_window=publication_year_window,
+            preferred_publication_years=preferred_publication_years,
+            acceptable_publication_lag_years=acceptable_publication_lag_years,
+            retrospective_evidence_allowed=retrospective_evidence_allowed,
+            retrospective_evidence_required=retrospective_evidence_required,
+            publication_scope_explicit=publication_scope_explicit,
             period_type=period_type,
             granularity_requirement=granularity_requirement,
             entity=entity,
             metric=metric,
         )
 
+    paths = _iter_corpus_files(root)
+    records = [source_identity(path, root) for path in paths] if source_files else []
+    policy, source_paths, hard_filter = source_file_scope(records, source_files, source_files_policy)
     scored_results: list[tuple[float, Path, str]] = []
-    for path in _iter_corpus_files(root):
+    for path in paths:
+        hinted = path.relative_to(root).as_posix() in source_paths
+        if hard_filter and not hinted:
+            continue
         try:
             text = _read_file_text(path)
         except Exception:
             continue
         score = _score_document(text, query, path)
+        if hinted:
+            score += 0.8 if hard_filter else 0.45
         if score <= 0:
             continue
         snippet = _best_snippet(text, query, snippet_chars)
@@ -1553,6 +1563,9 @@ def search_reference_corpus(
         "results": results,
         "documents": documents,
         "result_count": len(results),
+        "source_files_filter_applied": hard_filter,
+        "source_files_prior_applied": bool(source_paths),
+        "source_files_policy": policy,
     }
 
 

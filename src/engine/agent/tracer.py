@@ -481,9 +481,8 @@ def finalize_tracer(final_answer: str = "", cost_summary: dict | None = None, bu
     tracer = _active_tracer_var.get()
     if tracer is None:
         return None
-    path = tracer.finalize(final_answer, cost_summary, budget_summary)
     _active_tracer_var.set(None)
-    return path
+    return tracer.finalize(final_answer, cost_summary, budget_summary)
 
 
 def write_preflight_failure_trace(

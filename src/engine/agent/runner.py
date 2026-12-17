@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.errors import GraphRecursionError
 
 from engine.agent.budget import BudgetTracker
+from engine.agent.conversation import current_answer, previous_turns
 from engine.agent.cost import CostTracker, reset_active_cost_tracker, set_active_cost_tracker
 from engine.agent.runtime_clock import reset_runtime_steps
 from engine.agent.state import AgentState
@@ -18,7 +18,6 @@ from engine.runtime.context_manager import summarize_and_window
 
 logger = logging.getLogger(__name__)
 
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
 
 def _same_message(a: BaseMessage, b: BaseMessage) -> bool:
     if type(a) is not type(b):
@@ -28,12 +27,13 @@ def _same_message(a: BaseMessage, b: BaseMessage) -> bool:
     if isinstance(a, AIMessage):
         return (
             str(a.content or "").strip() == str(b.content or "").strip()
-            and bool(a.tool_calls) == bool(b.tool_calls)
+            and a.tool_calls == b.tool_calls
         )
     if isinstance(a, ToolMessage):
         return (
             str(a.content or "").strip() == str(b.content or "").strip()
-            and str(getattr(a, "name", "")) == str(getattr(b, "name", ""))
+            and a.name == b.name
+            and a.tool_call_id == b.tool_call_id
         )
     return False
 
@@ -51,17 +51,6 @@ def _benchmark_stateless_mode() -> bool:
     return os.getenv("BENCHMARK_STATELESS", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _strip_think_markup(text: str) -> str:
-    clean = _THINK_BLOCK_RE.sub("", text)
-    clean = clean.replace("<think>", "").replace("</think>", "")
-    return clean.strip()
-
-
-def _extract_final_answer(text: str) -> str:
-    clean = _strip_think_markup(text)
-    return clean or text.strip()
-
-
 def _extract_steps(final_state: AgentState, tracker: CostTracker, budget: BudgetTracker) -> list[dict]:
     steps = list(final_state.get("workpad", {}).get("events", []))
     for msg in final_state.get("messages", []):
@@ -70,13 +59,6 @@ def _extract_steps(final_state: AgentState, tracker: CostTracker, budget: Budget
     steps.append({"node": "cost_summary", **tracker.summary()})
     steps.append({"node": "budget_summary", **budget.summary()})
     return steps
-
-
-def _build_updated_history(final_state: AgentState, final_answer: str | None = None) -> list[BaseMessage]:
-    updated_history = [msg for msg in final_state.get("messages", []) if isinstance(msg, HumanMessage)]
-    if final_answer:
-        updated_history.append(AIMessage(content=_extract_final_answer(final_answer)))
-    return _dedupe_adjacent_messages(updated_history)
 
 
 async def run_agent(
@@ -117,13 +99,6 @@ async def run_agent_trace(
     reset_runtime_steps()
     tracker = CostTracker()
     budget = BudgetTracker()
-    cost_tracker_token = set_active_cost_tracker(tracker)
-
-    # ── Start RunTracer if enabled ──
-    tracer = start_tracer(trace_identity=trace_identity)
-    if tracer:
-        tracer.set_task(input_text)
-
     initial_state: AgentState = {
         "messages": messages,
         "profile_decision": {},
@@ -178,75 +153,43 @@ async def run_agent_trace(
         "fast_path_used": False,
     }
 
-    last_state = initial_state
+    cost_tracker_token = set_active_cost_tracker(tracker)
+    answer = ""
     try:
-        async for streamed_state in graph.astream(initial_state, config={"recursion_limit": 80}, stream_mode="values"):
-            if isinstance(streamed_state, dict):
-                last_state = streamed_state
-        final_state = last_state
-    except GraphRecursionError as exc:
-        logger.warning("[Safety] Recursion limit hit: %s", exc)
-        final_state = last_state if isinstance(last_state, dict) else initial_state
-        final_state = dict(final_state)
-        final_state["messages"] = _dedupe_adjacent_messages(list(final_state.get("messages", [])))
-        final_state["memory_store"] = None
-        workpad = dict(final_state.get("workpad", {}))
-        events = list(workpad.get("events", []))
-        events.append({"node": "runner", "action": "recursion limit hit"})
-        workpad["events"] = events
-        final_state["workpad"] = workpad
-        budget = final_state.get("budget_tracker", budget)
-        budget.log_budget_exit("recursion_limit", str(exc))
+        tracer = start_tracer(trace_identity=trace_identity)
+        if tracer:
+            tracer.set_task(input_text)
+        final_state = initial_state
+        fallback = "I was unable to generate a response."
+        try:
+            async for state in graph.astream(initial_state, config={"recursion_limit": 80}, stream_mode="values"):
+                if isinstance(state, dict):
+                    final_state = state
+        except GraphRecursionError as exc:
+            logger.warning("[Safety] Recursion limit hit: %s", exc)
+            fallback = "I was unable to complete this task within the step limit."
+            workpad = dict(final_state.get("workpad", {}))
+            workpad["events"] = [
+                *workpad.get("events", []),
+                {"node": "runner", "action": "recursion limit hit"},
+            ]
+            final_state = {**final_state, "workpad": workpad}
+            final_state.get("budget_tracker", budget).log_budget_exit("recursion_limit", str(exc))
 
-        partial_answer = ""
-        for msg in reversed(final_state.get("messages", [])):
-            if isinstance(msg, AIMessage) and msg.content and not msg.tool_calls:
-                partial_answer = _extract_final_answer(str(msg.content))
-                break
-        if not partial_answer:
-            partial_answer = "I was unable to complete this task within the step limit."
-        finalize_tracer(partial_answer, tracker.summary(), budget.summary())
-        reset_active_cost_tracker(cost_tracker_token)
+        final_state = dict(final_state)
+        final_state["messages"] = _dedupe_adjacent_messages(final_state.get("messages", []))
+        final_state["memory_store"] = None
+        tracker = final_state.get("cost_tracker", tracker)
+        budget = final_state.get("budget_tracker", budget)
+        answer = current_answer(final_state["messages"]) or fallback
+        # Rebuild from the windowed input, not the graph's intermediate drafts.
+        updated_history = [*previous_turns(messages), incoming_human, AIMessage(content=answer)]
         return {
-            "answer": partial_answer,
-            "steps": _extract_steps(final_state, final_state.get("cost_tracker", tracker), budget),
-            "updated_history": _build_updated_history(final_state, partial_answer),
+            "answer": answer,
+            "steps": _extract_steps(final_state, tracker, budget),
+            "updated_history": updated_history,
             "final_state": final_state,
         }
-
-    final_state = dict(final_state)
-    final_state["messages"] = _dedupe_adjacent_messages(list(final_state.get("messages", [])))
-    final_state["memory_store"] = None
-    tracker = final_state.get("cost_tracker", initial_state["cost_tracker"])
-    budget = final_state.get("budget_tracker", initial_state["budget_tracker"])
-    steps = _extract_steps(final_state, tracker, budget)
-    final_public_ai: AIMessage | None = None
-    for msg in reversed(final_state.get("messages", [])):
-        if isinstance(msg, AIMessage) and msg.content and not msg.tool_calls:
-            final_public_ai = msg
-            break
-    updated_history = _build_updated_history(
-        final_state,
-        _extract_final_answer(str(final_public_ai.content)) if final_public_ai is not None else None,
-    )
-
-    for msg in reversed(final_state.get("messages", [])):
-        if isinstance(msg, AIMessage) and msg.content and not msg.tool_calls:
-            answer = _extract_final_answer(str(msg.content))
-            finalize_tracer(answer, tracker.summary(), budget.summary())
-            reset_active_cost_tracker(cost_tracker_token)
-            return {
-                "answer": answer,
-                "steps": steps,
-                "updated_history": updated_history,
-                "final_state": final_state,
-            }
-
-    finalize_tracer("I was unable to generate a response.", tracker.summary(), budget.summary())
-    reset_active_cost_tracker(cost_tracker_token)
-    return {
-        "answer": "I was unable to generate a response.",
-        "steps": steps,
-        "updated_history": updated_history,
-        "final_state": final_state,
-    }
+    finally:
+        reset_active_cost_tracker(cost_tracker_token)
+        finalize_tracer(answer, tracker.summary(), budget.summary())

@@ -12,6 +12,7 @@ import re
 
 from langchain_core.messages import AIMessage
 
+from engine.agent.conversation import current_answer
 from engine.agent.runtime_clock import increment_runtime_step
 from engine.agent.state import AgentState
 
@@ -23,13 +24,6 @@ _INSUFFICIENCY_RE = re.compile(
     r"\b(?:insufficient data|insufficient evidence|cannot determine|cannot calculate|cannot compute|cannot answer|not present in the provided evidence|not available in the provided evidence|data is insufficient)\b",
     re.IGNORECASE,
 )
-
-
-def _latest_answer(messages) -> str:
-    for msg in reversed(messages):
-        if isinstance(msg, AIMessage) and msg.content:
-            return str(msg.content).strip()
-    return ""
 
 
 def _coerce_scalar(text: str):
@@ -196,7 +190,7 @@ def _adapt_final_answer_tags(source_text: str, contract: dict) -> str:
 def output_adapter(state: AgentState) -> dict:
     step = increment_runtime_step()
     contract = dict(state.get("answer_contract", {}))
-    source_text = _latest_answer(state.get("messages", []))
+    source_text = current_answer(state.get("messages", []))
     if not source_text or not contract.get("requires_adapter"):
         return {"messages": []}
 
